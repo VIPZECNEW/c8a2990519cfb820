@@ -165,7 +165,8 @@ case "help.getCountriesList": case "premium.getBoostsStatus": case "account.togg
    case "messages.report":case "messages.search":case "messages.searchGlobal":case "messages.editMessage":case "messages.sendReaction":
    case "messages.deleteMessages":case "channels.deleteMessages":case "messages.updatePinnedMessage":case "messages.forwardMessages":
    case "messages.getScheduledHistory":case "messages.deleteScheduledMessages":case "messages.setTyping":
-   case "messages.getDialogFilters":case "messages.updateDialogFilter":break;
+   case "messages.getDialogFilters":case "messages.updateDialogFilter":
+   case "payments.getPremiumGiftCodeOptions":case "payments.getStarGifts":case "payments.getStarsStatus":case "payments.checkCanSendGift":break;
    default:return false;
   }
   if(name.equals("account.getAuthorizations"))j.put("device",Build.MANUFACTURER+" "+Build.MODEL);
@@ -201,7 +202,7 @@ case "help.getCountriesList": case "premium.getBoostsStatus": case "account.togg
   if(id instanceof List)j.put("ids",new JSONArray((List<?>)id));
   else if(id instanceof Number)j.put("id",id);else peer(j,id);
   peer(j,field(m,"peer"));peer(j,field(m,"channel"));peer(j,field(m,"to_peer"));
-  for(String k:new String[]{"q","message","max_id","offset_id","limit","story_id","caption","hidden","next","unpin","msg_id","hash"})j.put(k,field(m,k));
+  for(String k:new String[]{"q","message","max_id","offset_id","limit","story_id","caption","hidden","next","unpin","msg_id","hash","gift_id"})j.put(k,field(m,k));
   Object rnd=field(m,"random_id");
   if(rnd instanceof List){JSONArray a=new JSONArray();for(Object x:list(rnd))a.put(String.valueOf(x));j.put("randoms",a);}
   else if(rnd!=null)j.put("random_id",String.valueOf(rnd));
@@ -299,13 +300,15 @@ case "help.getCountriesList": case "premium.getBoostsStatus": case "account.togg
   }catch(Exception ignored){}
  }
  public static void updated(Object transport,JSONObject obj){
-  if(app==null||(!obj.has("season")&&!obj.has("blocked")&&!obj.has("blocks")))return;
+  if(app==null||(!obj.has("season")&&!obj.has("blocked")&&!obj.has("blocks")&&!obj.has("suspensions")))return;
   final String prefix=get(transport,"account")+":";
   main.post(()->{
    try{
    if(obj.has("season")&&!obj.optString("season","").equals(season)){settings(obj);heading(bar.get(),null,icon.get());}
-   JSONArray ids=obj.optJSONArray("blocks");
-   if(ids!=null){app.getSharedPreferences("ig.alerts",0).edit().putLong("lastUse"+get(transport,"account"),System.currentTimeMillis()).apply();Iterator<String> it=bans.iterator();while(it.hasNext())if(it.next().startsWith(prefix))it.remove();for(int i=0;i<ids.length();i++)bans.add(prefix+ids.optLong(i));}
+   JSONArray ids=obj.optJSONArray("blocks"),sus=obj.optJSONArray("suspensions");
+   if(ids!=null||sus!=null)app.getSharedPreferences("ig.alerts",0).edit().putLong("lastUse"+get(transport,"account"),System.currentTimeMillis()).putLong("next"+get(transport,"account"),0).apply();
+   if(ids!=null){Iterator<String> it=bans.iterator();while(it.hasNext())if(it.next().startsWith(prefix))it.remove();for(int i=0;i<ids.length();i++)bans.add(prefix+ids.optLong(i));}
+   if(sus!=null){Iterator<String> it=suspensions.iterator();while(it.hasNext())if(it.next().startsWith(prefix))it.remove();for(int i=0;i<sus.length();i++)suspensions.add(prefix+sus.optLong(i));}
    if(obj.has("blocked")){String key=prefix+obj.optLong("dialog");if(obj.optBoolean("readonly"))services.add(key);else services.remove(key);if(obj.optBoolean("suspended"))suspensions.add(key);else suspensions.remove(key);if(obj.optBoolean("blocked"))bans.add(key);else bans.remove(key);}
    for(android.view.ViewGroup view:new ArrayList<>(inputs.keySet()))if(view!=null&&view.isAttachedToWindow())refresh(view);
    }catch(RuntimeException e){problem(e);}
@@ -318,7 +321,7 @@ case "help.getCountriesList": case "premium.getBoostsStatus": case "account.togg
   main.post(new Runnable(){public void run(){if(System.currentTimeMillis()-lastToast<3000)return;lastToast=System.currentTimeMillis();android.widget.Toast.makeText(app,text,1).show();}});
  }
  public static void network(java.net.HttpURLConnection c){
-  c.setRequestProperty("X-IroGram-Device",android.net.Uri.encode(Build.MANUFACTURER+" "+Build.MODEL+" • Android "+Build.VERSION.RELEASE+" ("+Build.VERSION.SDK_INT+") • 13.6.0"));
+  c.setRequestProperty("X-IroGram-Device",android.net.Uri.encode(Build.MANUFACTURER+" "+Build.MODEL+" • Android "+Build.VERSION.RELEASE+" ("+Build.VERSION.SDK_INT+") • 13.6.2"));
  }
  public static void response(Object transport,java.net.HttpURLConnection c,int code){
   if(code==200)return;

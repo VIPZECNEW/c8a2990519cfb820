@@ -583,7 +583,7 @@ if(isBot||isClient){
  const digest=await hash(token)
  const who=isBot?await first('SELECT id,name FROM users JOIN ig_bots ON uid=id WHERE secret_hash=?',digest):await first('SELECT id,name,expires FROM users JOIN sessions ON uid=id WHERE hash=? AND expires>?',digest,now)
  if(!who)return fail('auth',401)
- if(await stopped(isBot?'bots':'users',who.id))return fail('disabled',403)
+ if(isBot?await stopped('bots',who.id):await suspended(who.id))return fail('disabled',403)
  if(!isBot&&who.expires<now+604800000)await run('UPDATE sessions SET expires=? WHERE hash=? AND expires>?',now+2592000000,digest,now)
  const me=who.id,username=String(p.username||'').trim().toLowerCase().replace(/^@/,'')
  const ok=result=>out({ok:true,result})
@@ -680,7 +680,7 @@ if(isBot||isClient){
   if(typeof p.text!=='string'||!p.text.trim()||p.text.length>3000)return fail('invalid')
   let to=typeof p.chat_id==='string'&&p.chat_id.startsWith('@')?await first('SELECT id FROM users WHERE name=?',p.chat_id.slice(1).toLowerCase()):await first('SELECT id FROM users WHERE id=? AND name IS NOT NULL',Number(p.chat_id)||0)
   if(!to)return fail('missing',404)
-  if(await blocked(me,to.id))return fail('denied',403)
+  if(await blocked(me,to.id)||await suspended(to.id))return fail('denied',403)
   if(isBot&&(!await first('SELECT 1 FROM messages WHERE a=? AND b=? LIMIT 1',to.id,me)||await first('SELECT 1 FROM ig_bots WHERE uid=?',to.id)))return fail('start_required',403)
   if(!await limit('send'+me,45,60000))return fail('limit',429)
   const nonce=await hash('api:'+to.id+':'+String(p.request_id||random()).slice(0,100))
@@ -715,9 +715,9 @@ const visible=(subject,key)=>`(${subject}=${u.id} OR (NOT EXISTS(SELECT 1 FROM i
 if(op==='alerts'){
  const since=Math.max(now-86400000,Number(p.since)||now),b=await budget(env,u.id,now)
  const a=await first('SELECT id,body,t FROM ig_push WHERE t>? AND t<=? ORDER BY id DESC LIMIT 1',since,now)
- const m=await first(`SELECT 1 n FROM messages m WHERE m.a<>?1 AND m.t>?2 AND m.t<=?3 AND (m.b=?1 OR m.b IN (SELECT -room FROM members WHERE uid=?1))
- AND coalesce((SELECT json_extract(v,'$.mute') FROM ig_pref WHERE scope='notify' AND target=?1 AND k=CAST(CASE WHEN m.b>0 THEN m.a ELSE m.b END AS TEXT)),(SELECT json_extract(v,'$.mute') FROM ig_pref WHERE scope='notify' AND target=?1 AND k=CASE WHEN m.b>0 THEN 'users' WHEN EXISTS(SELECT 1 FROM rooms WHERE id=-m.b AND kind='channel') THEN 'channels' ELSE 'groups' END),0)*1000<=?3 LIMIT 1`,u.id,since,now)
- return out({now,body:a?.body||'',count:m?.n||0,after:Math.min(DAY,Math.max(900000,b.interval*600))})
+ const m=await first(`SELECT count(*) n FROM (SELECT 1 FROM messages m WHERE m.a<>?1 AND m.t>?2 AND m.t<=?3 AND (m.b=?1 OR m.b IN (SELECT -room FROM members WHERE uid=?1))
+ AND coalesce((SELECT json_extract(v,'$.mute') FROM ig_pref WHERE scope='notify' AND target=?1 AND k=CAST(CASE WHEN m.b>0 THEN m.a ELSE m.b END AS TEXT)),(SELECT json_extract(v,'$.mute') FROM ig_pref WHERE scope='notify' AND target=?1 AND k=CASE WHEN m.b>0 THEN 'users' WHEN EXISTS(SELECT 1 FROM rooms WHERE id=-m.b AND kind='channel') THEN 'channels' ELSE 'groups' END),0)*1000<=?3 LIMIT 100)`,u.id,since,now)
+ return out({now,body:a?.body||'',count:m?.n||0,after:b.pressure>1?3600000:900000})
 }
 if(op==='send'||op==='tl'&&['messages.sendMessage','messages.sendMedia','messages.forwardMessages','messages.sendMultiMedia','stories.sendStory','messages.sendQuickReplyMessages'].includes(p.method)){
  const denied=await allowance(u.id);if(denied)return denied
@@ -1685,15 +1685,19 @@ if(x.discussion){i(-2083123262);i(1);i(x.comments);i(1);l(x.discussion)}if(x.edi
  }
  if(method==='messages.getSearchCounters'){
   if(!await accessible(dest))return fail('denied',403)
-  const list=Array.isArray(p.filters)?p.filters.slice(0,24).map(x=>String(x).split('inputmessagesfilter').pop()).filter(x=>Object.hasOwn(filters,x)):[]
-  const vals=list.length?await first('SELECT '+list.map((x,n)=>'sum(CASE WHEN '+filterClause(x)+' THEN 1 ELSE 0 END) c'+n).join(',')+' FROM messages m WHERE '+thread(dest)):{}
+  const list=[...new Set(Array.isArray(p.filters)?p.filters.slice(0,24).map(x=>String(x).split('inputmessagesfilter').pop()).filter(x=>Object.hasOwn(filters,x)):[])]
+  const mediaKind={gif:"json_extract(j.info,'$.mime')='image/gif'",music:"json_extract(j.info,'$.audio') AND NOT json_extract(j.info,'$.voice')",voice:"json_extract(j.info,'$.voice')",roundvoice:"json_extract(j.info,'$.voice')",photovideo:"json_extract(j.info,'$.photo') OR json_extract(j.info,'$.video')",photos:"json_extract(j.info,'$.photo')",video:"json_extract(j.info,'$.video')",document:"a.mid IS NOT NULL AND NOT json_extract(j.info,'$.photo') AND NOT json_extract(j.info,'$.audio') AND NOT json_extract(j.info,'$.video')"}
+  const clause=x=>Object.hasOwn(mediaKind,x)?mediaKind[x]:x==='url'?"(instr(m.body,'https://') OR instr(m.body,'http://'))":x==='poll'?'po.mid IS NOT NULL':x==='pinned'?'d.pin=1':x==='geo'||x==='contacts'?"json_extract(c.card,'$."+(x==='geo'?'lat':'phone')+"') IS NOT NULL":!x||x==='empty'?'1':'0'
+  const joins=(list.some(x=>Object.hasOwn(mediaKind,x))?' LEFT JOIN ig_attach a ON a.mid=m.id LEFT JOIN ig_media j ON j.id=a.ref':'')+(list.includes('poll')?' LEFT JOIN ig_polls po ON po.mid=m.id':'')+(list.includes('pinned')?' LEFT JOIN ig_detail d ON d.mid=m.id':'')+(list.some(x=>x==='geo'||x==='contacts')?' LEFT JOIN ig_cards c ON c.mid=m.id':'')
+  const vals=list.length?await first('SELECT '+list.map((x,n)=>'sum(CASE WHEN '+clause(x)+' THEN 1 ELSE 0 END) c'+n).join(',')+' FROM messages m'+joins+' WHERE '+thread(dest)):{}
   vec(list,(x,n)=>{i(-398136321);i(0);i(filters[x]);i(vals['c'+n]||0)});return result()
  }
 
  if(method==='messages.search'||method==='messages.searchGlobal'){
   if(dest&&!await accessible(dest))return fail('denied',403)
   const where=dest?thread(dest):'(m.a='+me+' AND m.b>0 OR m.b='+me+' OR m.b IN (SELECT -room FROM members WHERE uid='+me+'))'
-  const rows=await many(readOnly+'WHERE '+where+' AND '+filterClause(p.filterType)+' AND instr(lower(m.body),lower(?)) AND n.id<? '+(p.pinned?'AND EXISTS(SELECT 1 FROM ig_detail WHERE mid=m.id AND pin=1) ':'')+'ORDER BY n.id DESC LIMIT ?',String(p.q||'').slice(0,120),Number(p.offset_id)||2147483647,limitRows)
+  const query=String(p.q||'').slice(0,120)
+  const rows=await many(readOnly+'WHERE '+where+' AND '+filterClause(p.filterType)+(query?' AND instr(lower(m.body),lower(?))':'')+' AND n.id<? '+(p.pinned?'AND EXISTS(SELECT 1 FROM ig_detail WHERE mid=m.id AND pin=1) ':'')+'ORDER BY n.id DESC LIMIT ?',...(query?[query]:[]),Number(p.offset_id)||2147483647,limitRows)
   const {rs,us}=await data(rows);i(494135274);vec(rows,msg);vec([],user);vec(rs,roomObj);vec(us,user);return result()
  }
  if(['messages.editMessage','messages.sendReaction','messages.updatePinnedMessage','messages.deleteMessages','channels.deleteMessages','messages.forwardMessages'].includes(method)){
@@ -1837,6 +1841,16 @@ if(x.discussion){i(-2083123262);i(1);i(x.comments);i(1);l(x.discussion)}if(x.edi
   const rows=await many(readOnly+'WHERE n.id IN (SELECT value FROM json_each(?)) AND ((m.b>0 AND (m.a=? OR m.b=?)) OR (m.b<0 AND (EXISTS(SELECT 1 FROM members WHERE room=-m.b AND uid=?) OR EXISTS(SELECT 1 FROM ig_room_info WHERE room=-m.b AND handle IS NOT NULL)))) AND (?=0 OR m.b=?)',JSON.stringify(ids),me,me,me,rid,-rid)
   const {rs,us}=await data(rows);i(494135274);vec(rows,msg);vec([],user);vec(rs,roomObj);vec(us,user);return result()
  }
+ if(method==='payments.getPremiumGiftCodeOptions'){
+  const options=[[3,9000000,300],[6,16000000,550],[12,28000000,1000]]
+  vec(options.flatMap(([months,irr,stars])=>[[months,'IRR',irr],[months,'XTR',stars]]),([months,currency,amount])=>{i(629052971);i(0);i(1);i(months);s(currency);l(amount)});return result()
+ }
+ if(method==='payments.getStarGifts'){i(785918357);i(1);vec([],user);vec([],roomObj);vec([],user);return result()}
+ if(method==='payments.getStarsStatus'){
+  const wallet=!dest||dest===me?await first("SELECT v FROM ig_pref WHERE scope='wallet' AND target=? AND k='stars'",me):null
+  i(1822222573);i(0);i(-1145654109);l(Math.max(0,Number(wallet?.v)||0));i(0);vec([],roomObj);vec([],user);return result()
+ }
+ if(method==='payments.checkCanSendGift'){i(-706379148);textEntity('این هدیه در آیروگرام در دسترس نیست.');return result()}
  if(method==='messages.getPeerSettings'){i(1753266509);i(608290891);i(0);vec([],user);vec([],user);return result()}
  
  if(method==='updates.getDifference'){i(1567990072);i(sec);i(0);return result()}
@@ -1879,8 +1893,9 @@ if(x.discussion){i(-2083123262);i(1);i(x.comments);i(1);l(x.discussion)}if(x.edi
   const biz=k=>JSON.parse(read('business',k)||'null')
   const d=read('users','birthday')&&await first("SELECT 1 FROM users u WHERE u.id=? AND "+visible("u.id","birthday"),x.uid)?JSON.parse(read('users','birthday')):null,intro=biz('intro'),hours=biz('workhours'),loc=biz('location')
   const descriptions=new Map(JSON.parse(read('bots','descriptions')||'[]'))
+  const blockedBy=await first('SELECT 1 FROM ig_block WHERE uid=? AND peer=?',x.uid,me),readonly=await first('SELECT 1 FROM ig_services WHERE uid=?',x.uid)
   if(x.suspended)x.bio='این حساب تعلیق و مسدود شده است.'
-  else if(await first('SELECT 1 FROM ig_block WHERE uid=? AND peer=?',x.uid,me))x.bio='این کاربر شما را مسدود کرده است.'
+  else if(blockedBy)x.bio='این کاربر شما را مسدود کرده است.'
   const bf=x.bot&&await first("SELECT id FROM users WHERE id=? AND email='system:irogram-botfather'",x.uid)
   const commands=JSON.parse(read('bots','commands')||'["start"]')
   i(997004590);i(315061421);i((x.bot?8:0)|(x.bio?2:0)|(await first('SELECT 1 FROM ig_block WHERE uid=? AND peer=?',me,x.uid)?1:0));i((d?32:0)|(intro?16:0)|(loc?2:0)|(hours?1:0)|(read("users","ads")==="1"?128:0));l(x.uid);if(x.bio)s(x.bio);i(608290891);i(0);notify(await notifyFor(x.uid))
@@ -1889,7 +1904,7 @@ if(x.discussion){i(-2083123262);i(1);i(x.comments);i(1);l(x.discussion)}if(x.edi
   if(hours){i(-1936543592);i(0);s(hours.tz);vec(hours.weekly,w=>{i(302717625);i(w[0]);i(w[1])})}
   if(loc){i(-1403249929);i(loc.lat==null?0:1);if(loc.lat!=null){i(-1297942941);i(0);for(const v of [loc.lng,loc.lat]){const a=new DataView(new ArrayBuffer(8));a.setFloat64(0,v,true);i(a.getInt32(0,true));i(a.getInt32(4,true))}l(0)}s(loc.address)}
   if(intro){i(1510606445);i(0);s(intro.title);s(intro.description)}
-  if(d){i(1821253126);i(d.year?1:0);i(d.day);i(d.month);if(d.year)i(d.year)}vec([],roomObj);vec([x],user);return result()
+  if(d){i(1821253126);i(d.year?1:0);i(d.day);i(d.month);if(d.year)i(d.year)}vec([],roomObj);vec([x],user);return result({dialog:x.uid,suspended:!!x.suspended,readonly:!!readonly,blocked:!!blockedBy})
  }
  if(method==='messages.createChat'||method==='channels.createChannel'){
   const title=String(p.title||'').trim()
@@ -1934,7 +1949,8 @@ if(x.discussion){i(-2083123262);i(1);i(x.comments);i(1);l(x.discussion)}if(x.edi
   const {rs,us}=await data(rows)
   for(const row of rows)row.changed=changes.find(x=>x.nid===row.nid)?.edited
   await events(rs,us,rows,changes.filter(x=>x.deleted))
-  return result({cursor:next,season:state.season||'',pollMs:plan.active<20&&plan.pressure===1?(changes.length?2200:5500):plan.interval,blocks:(await many('SELECT uid FROM ig_block WHERE peer=? LIMIT 500',me)).map(v=>v.uid)})
+  const [blockRows,suspensionRows]=await Promise.all([many('SELECT uid FROM ig_block WHERE peer=? LIMIT 500',me),many("SELECT uid FROM (SELECT DISTINCT CASE WHEN a=?1 THEN b ELSE a END uid FROM messages WHERE b>0 AND (a=?1 OR b=?1)) WHERE uid<>?1 AND EXISTS(SELECT 1 FROM ig_control WHERE scope='users' AND target=uid AND NOT EXISTS(SELECT 1 FROM ig_suspension su WHERE su.uid=uid AND su.until>0 AND su.until<=?2)) LIMIT 500",me,now)])
+  return result({cursor:next,season:state.season||'',pollMs:plan.active<20&&plan.pressure===1?(changes.length?2200:5500):plan.interval,blocks:blockRows.map(v=>v.uid),suspensions:suspensionRows.map(v=>v.uid)})
  }
  if(method==='messages.getDialogs'||method==='messages.getPeerDialogs'){
   const specific=method==='messages.getPeerDialogs'
