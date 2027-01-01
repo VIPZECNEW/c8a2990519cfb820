@@ -1,0 +1,9 @@
+set -e
+python camera8.py
+python reaction8.py
+python patch.py
+python smali5.py
+python smali7.py
+python brand_strings.py
+for i in 6 7 8 9 ""; do rm -f fixed$i.dex; java -Xmx2300m -cp 'jars/*' org.jf.smali.Main a sm$i -j 4 -o fixed$i.dex; test -s fixed$i.dex; done
+java -Xmx1200m -cp "jars/*" org.jf.smali.Main a extra -j 3 -o fixed12.dex
